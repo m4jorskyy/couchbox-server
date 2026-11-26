@@ -21,7 +21,10 @@ pub enum InputOp {
         value: String,
         submit: bool,
     },
-    Media(MediaAction),
+    Media {
+        action: MediaAction,
+        app_id: Option<String>,
+    },
 }
 
 #[cfg(target_os = "macos")]
@@ -128,13 +131,19 @@ fn execute_op(enigo: &mut Enigo, op: InputOp) {
                 let _ = enigo.key(Key::Escape, Direction::Click);
             }
             NavAction::BrowserBack => {
+                #[cfg(target_os = "windows")]
+                {
+                    // Native VK_BROWSER_BACK avoids Alt+Left being hijacked by Netflix player as -10s seek
+                    let _ = enigo.key(Key::BrowserBack, Direction::Click);
+                }
                 #[cfg(target_os = "macos")]
                 {
+                    // Cmd+[ navigates back in Chrome/Brave without sending LeftArrow (which Netflix hijacks as -10s)
                     let _ = enigo.key(Key::Meta, Direction::Press);
-                    let _ = enigo.key(Key::LeftArrow, Direction::Click);
+                    let _ = enigo.key(Key::Unicode('['), Direction::Click);
                     let _ = enigo.key(Key::Meta, Direction::Release);
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
                 {
                     let _ = enigo.key(Key::Alt, Direction::Press);
                     let _ = enigo.key(Key::LeftArrow, Direction::Click);
@@ -240,15 +249,29 @@ fn execute_op(enigo: &mut Enigo, op: InputOp) {
                 }
             },
         },
-        InputOp::Media(action) => match action {
+        InputOp::Media { action, app_id } => match action {
             MediaAction::PlayPause => {
                 let _ = enigo.key(Key::Space, Direction::Click);
             }
             MediaAction::SeekBack => {
-                let _ = enigo.key(Key::LeftArrow, Direction::Click);
+                if app_id.as_deref() == Some("spotify") {
+                    // Spotify Web Player seeks backward with Shift+LeftArrow
+                    let _ = enigo.key(Key::Shift, Direction::Press);
+                    let _ = enigo.key(Key::LeftArrow, Direction::Click);
+                    let _ = enigo.key(Key::Shift, Direction::Release);
+                } else {
+                    let _ = enigo.key(Key::LeftArrow, Direction::Click);
+                }
             }
             MediaAction::SeekForward => {
-                let _ = enigo.key(Key::RightArrow, Direction::Click);
+                if app_id.as_deref() == Some("spotify") {
+                    // Spotify Web Player seeks forward with Shift+RightArrow
+                    let _ = enigo.key(Key::Shift, Direction::Press);
+                    let _ = enigo.key(Key::RightArrow, Direction::Click);
+                    let _ = enigo.key(Key::Shift, Direction::Release);
+                } else {
+                    let _ = enigo.key(Key::RightArrow, Direction::Click);
+                }
             }
             MediaAction::Mute => system_mute(enigo),
             MediaAction::VolUp => system_volume_step(enigo, true),

@@ -219,7 +219,10 @@ fn dispatch_command(state: &AxumState, cmd: RemoteCommand) {
             });
         }
         RemoteCommand::Media { action } => {
-            state.input.send(InputOp::Media(action));
+            state.input.send(InputOp::Media {
+                action,
+                app_id: active_app_id,
+            });
         }
         RemoteCommand::App {
             action,
