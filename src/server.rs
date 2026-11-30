@@ -1,7 +1,7 @@
 use crate::controller::{launch_app_by_id, open_custom_url, return_to_home, sync_active_child};
 use crate::input::{InputController, InputOp};
 use crate::power::handle_power_action;
-use crate::protocol::{AppAction, NavAction, RemoteCommand, RemoteSync};
+use crate::protocol::{AppAction, MediaAction, NavAction, RemoteCommand, RemoteSync};
 use crate::state::SharedRuntime;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -13,6 +13,9 @@ use futures_util::{SinkExt, StreamExt};
 use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tower_http::cors::CorsLayer;
 
@@ -25,6 +28,7 @@ pub struct AxumState {
     pub runtime: SharedRuntime,
     pub input: InputController,
     pub app_handle: AppHandle,
+    pub yt_seek_gen: Arc<AtomicU64>,
 }
 
 #[derive(Deserialize)]
@@ -56,6 +60,7 @@ pub async fn start_server(
         runtime,
         input,
         app_handle,
+        yt_seek_gen: Arc::new(AtomicU64::new(0)),
     };
 
     let router = Router::new()
@@ -172,9 +177,13 @@ fn dispatch_command(state: &AxumState, cmd: RemoteCommand) {
     match cmd {
         RemoteCommand::Nav { action } => match action {
             NavAction::Home => {
+                state.yt_seek_gen.store(0, Ordering::SeqCst);
                 return_to_home(&state.runtime, &state.app_handle);
             }
             other => {
+                if matches!(other, NavAction::Ok | NavAction::Back | NavAction::BrowserBack) {
+                    state.yt_seek_gen.store(0, Ordering::SeqCst);
+                }
                 if on_home {
                     let mapped = match other {
                         NavAction::BrowserBack => NavAction::Back,
@@ -219,10 +228,54 @@ fn dispatch_command(state: &AxumState, cmd: RemoteCommand) {
             });
         }
         RemoteCommand::Media { action } => {
-            state.input.send(InputOp::Media {
-                action,
-                app_id: active_app_id,
-            });
+            if active_app_id.as_deref() == Some("youtube") {
+                match action {
+                    MediaAction::SeekBack | MediaAction::SeekForward => {
+                        state.input.send(InputOp::Media {
+                            action,
+                            app_id: active_app_id,
+                        });
+                        // YouTube TV pauses on the seek scrubber and reverts to the old timestamp
+                        // unless Return (OK) commits the new position. Auto-commit 650ms after the
+                        // last seek tap so rapid multi-taps still scrub smoothly.
+                        let gen = state.yt_seek_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                        let seek_gen = Arc::clone(&state.yt_seek_gen);
+                        let input = state.input.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(650)).await;
+                            if seek_gen
+                                .compare_exchange(gen, 0, Ordering::SeqCst, Ordering::SeqCst)
+                                .is_ok()
+                            {
+                                input.send(InputOp::Nav(NavAction::Ok));
+                            }
+                        });
+                    }
+                    MediaAction::PlayPause => {
+                        // If the YouTube TV scrubber is active, commit the seek with Return
+                        // instead of sending Space (which cancels the seek back to the old spot).
+                        if state.yt_seek_gen.swap(0, Ordering::SeqCst) != 0 {
+                            state.input.send(InputOp::Nav(NavAction::Ok));
+                        } else {
+                            state.input.send(InputOp::Media {
+                                action,
+                                app_id: active_app_id,
+                            });
+                        }
+                    }
+                    _ => {
+                        state.input.send(InputOp::Media {
+                            action,
+                            app_id: active_app_id,
+                        });
+                    }
+                }
+            } else {
+                state.input.send(InputOp::Media {
+                    action,
+                    app_id: active_app_id,
+                });
+            }
         }
         RemoteCommand::App {
             action,
